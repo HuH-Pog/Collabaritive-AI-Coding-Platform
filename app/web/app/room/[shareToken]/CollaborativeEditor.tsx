@@ -38,6 +38,14 @@ import AIEditPanel, {
   type EditProposal,
 } from "./AIEditPanel";
 
+import ImportProjectButton, {
+  type ImportEntry,
+} from "./ImportProjectButton";
+
+
+import ExportProjectButton from "./ExportProjectButton";
+
+
 const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:4000";
 const WS_URL = process.env.NEXT_PUBLIC_REALTIME_URL ?? "ws://localhost:1234";
 
@@ -169,6 +177,18 @@ export default function CollaborativeEditor({
 const [aiRunContext, setAIRunContext] =
   useState<AIContext | null>(null);
 
+  const [cancellingRun, setCancellingRun] = useState(false);
+const [runNotice, setRunNotice] = useState("");
+
+const cancellingRunRef = useRef(false);
+
+const runHandleRef = useRef<{
+  jobId: string;
+  resultToken: string;
+  documentName: string;
+  controller: AbortController;
+} | null>(null);
+
 const getCheckpointToken = useCallback(async () => {
   const access = await fetchRoomAccess(shareToken);
 
@@ -217,6 +237,8 @@ aiWorkspaceRef.current = {
     return () => {
       runControllerRef.current?.abort();
       runControllerRef.current = null;
+      runHandleRef.current = null;
+setRunNotice("");
     };
   }, [shareToken]);
 
@@ -580,6 +602,231 @@ const fileMap = doc.getMap<WorkspaceEntry>("files");
     text.delete(0, text.length);
     text.insert(0, proposal.replacementCode);
   }, "ai-proposed-edit");
+}
+
+async function importProject(
+  imported: ImportEntry[],
+  folderName: string
+): Promise<void> {
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$/.test(folderName)) {
+    throw new Error(
+      "Use a folder name starting with a letter or number, followed by letters, numbers, dots, underscores or hyphens."
+    );
+  }
+
+  const startingWorkspace = aiWorkspaceRef.current;
+  const expectedDocumentName = startingWorkspace.documentName;
+
+  if (!startingWorkspace.doc || !startingWorkspace.canEdit) {
+    throw new Error("Connect as an owner or editor to import.");
+  }
+
+  const doc: Y.Doc = startingWorkspace.doc;
+  const fileMap = doc.getMap<WorkspaceEntry>("files");
+
+  function captureWorkspace() {
+    return Array.from(fileMap.values())
+      .sort((a, b) => a.id.localeCompare(b.id))
+      .map((entry) =>
+        entry.kind === "folder"
+          ? {
+              id: entry.id,
+              kind: "folder" as const,
+              name: entry.name,
+              parentId: entry.parentId,
+            }
+          : {
+              id: entry.id,
+              kind: "file" as const,
+              name: entry.name,
+              parentId: entry.parentId,
+              content: doc.getText(entry.textKey).toString(),
+            }
+      );
+  }
+
+  const before = captureWorkspace();
+  const fingerprint = JSON.stringify(before);
+
+  function assertStillValid() {
+    const current = aiWorkspaceRef.current;
+
+    if (
+      current.doc !== doc ||
+      current.documentName !== expectedDocumentName ||
+      !current.canEdit ||
+      !providerRef.current
+    ) {
+      throw new Error("Workspace access changed. Reconnect and try again.");
+    }
+
+    if (JSON.stringify(captureWorkspace()) !== fingerprint) {
+      throw new Error(
+        "The workspace changed while preparing the import. Review it and try again."
+      );
+    }
+
+    const conflict = Array.from(fileMap.values()).some((entry) => {
+      // Match the explorer: entries with missing parents appear at root.
+      const visibleParent =
+        entry.parentId !== null &&
+        fileMap.get(entry.parentId)?.kind === "folder"
+          ? entry.parentId
+          : null;
+
+      return (
+        visibleParent === null &&
+        entry.name.toLowerCase() === folderName.toLowerCase()
+      );
+    });
+
+    if (conflict) {
+      throw new Error(
+        `"${folderName}" already exists at the workspace root. Choose another folder name.`
+      );
+    }
+  }
+
+  assertStillValid();
+
+  if (before.length + imported.length + 1 > 500) {
+    throw new Error("The resulting workspace would exceed 500 entries.");
+  }
+
+  const rootId = crypto.randomUUID();
+
+  const additions: {
+    entry: WorkspaceEntry;
+    content: string | null;
+  }[] = [
+    {
+      entry: {
+        id: rootId,
+        kind: "folder",
+        name: folderName,
+        parentId: null,
+      },
+      content: null,
+    },
+  ];
+
+  const folderIds = new Map<string, string>([["", rootId]]);
+
+  // The reader returns parent folders before their children.
+  for (const item of imported) {
+    if (`${folderName}/${item.path}`.length > 240) {
+      throw new Error(`The imported path is too long: "${item.path}".`);
+    }
+
+    const parts = item.path.split("/");
+    const name = parts.pop()!;
+    const parentPath = parts.join("/");
+    const parentId = folderIds.get(parentPath);
+
+    if (!parentId) {
+      throw new Error(`Missing parent folder for "${item.path}".`);
+    }
+
+    const id = crypto.randomUUID();
+
+    if (item.kind === "folder") {
+      folderIds.set(item.path, id);
+
+      additions.push({
+        entry: { id, kind: "folder", name, parentId },
+        content: null,
+      });
+    } else {
+      additions.push({
+        entry: {
+          id,
+          kind: "file",
+          name,
+          parentId,
+          textKey: `file:${id}`,
+        },
+        content: item.content,
+      });
+    }
+  }
+
+  // Ensure both the current and resulting snapshots fit the checkpoint API.
+  const after = [
+    ...before,
+    ...additions.map(({ entry, content }) =>
+      entry.kind === "folder"
+        ? {
+            id: entry.id,
+            kind: "folder" as const,
+            name: entry.name,
+            parentId: entry.parentId,
+          }
+        : {
+            id: entry.id,
+            kind: "file" as const,
+            name: entry.name,
+            parentId: entry.parentId,
+            content: content ?? "",
+          }
+    ),
+  ];
+
+  const checkpointName = `Before ZIP import: ${folderName}`.slice(0, 80);
+  const body = JSON.stringify({
+    name: checkpointName,
+    entries: before,
+  });
+
+  const futureBody = JSON.stringify({
+    name: checkpointName,
+    entries: after,
+  });
+
+  const encoder = new TextEncoder();
+
+  if (
+    encoder.encode(body).byteLength > 450_000 ||
+    encoder.encode(futureBody).byteLength > 450_000
+  ) {
+    throw new Error(
+      "The workspace would exceed the current checkpoint request size. Import fewer files."
+    );
+  }
+
+  const token = await getCheckpointToken();
+
+  assertStillValid();
+
+  const response = await fetch(`${API_URL}/api/checkpoints`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${token}`,
+    },
+    signal: AbortSignal.timeout(15_000),
+    body,
+  });
+
+  const data = await response.json();
+
+  if (!response.ok) {
+    throw new Error(
+      data.error ?? "Could not save the checkpoint. No files were imported."
+    );
+  }
+
+  assertStillValid();
+
+  // Apply all additions in one local Yjs transaction.
+  doc.transact(() => {
+    for (const { entry, content } of additions) {
+      fileMap.set(entry.id, entry);
+
+      if (entry.kind === "file") {
+        doc.getText(entry.textKey).insert(0, content ?? "");
+      }
+    }
+  }, "zip-import");
 }
 
     function getAIContext(action: AIAction): AIContext {
@@ -1035,7 +1282,13 @@ function deleteFolder(folderId: string): string | null {
     return;
   }
 
-  if (!editor || runControllerRef.current) return;
+  if (
+  !editor ||
+  runControllerRef.current ||
+  cancellingRunRef.current
+) {
+  return;
+}
 
   if (
     !canEdit ||
@@ -1067,6 +1320,7 @@ function deleteFolder(folderId: string): string | null {
       payload = { code };
     }
   } catch (err) {
+    
     setRunError(
       err instanceof Error ? err.message : "Could not read project."
     );
@@ -1084,10 +1338,10 @@ function deleteFolder(folderId: string): string | null {
   runControllerRef.current = controller;
 
   // Includes queue waiting time and execution.
-  const timeoutId = window.setTimeout(
-    () => controller.abort(),
-    120_000
-  );
+ const timeoutId = window.setTimeout(
+  () => controller.abort("timeout"),
+  120_000
+);
 
   setIsRunning(true);
   setRunPhase("submitting");
@@ -1136,7 +1390,21 @@ function deleteFolder(folderId: string): string | null {
       throw new Error("The server returned an invalid job.");
     }
 
-    if (runControllerRef.current !== controller) return;
+    if (
+  runControllerRef.current !== controller ||
+  controller.signal.aborted
+) {
+  return;
+}
+
+runHandleRef.current = {
+  jobId: submission.jobId,
+  resultToken: submission.resultToken,
+  documentName,
+  controller,
+};
+
+setRunPhase("queued");
 
     setRunPhase("queued");
 
@@ -1236,6 +1504,13 @@ function deleteFolder(folderId: string): string | null {
     }
   } catch (err) {
     if (runControllerRef.current !== controller) return;
+    // The Stop/Cancel handler displays its own status message.
+if (
+  controller.signal.aborted &&
+  controller.signal.reason === "user-stop"
+) {
+  return;
+}
 
     setRunError(
       controller.signal.aborted
@@ -1248,12 +1523,103 @@ function deleteFolder(folderId: string): string | null {
     window.clearTimeout(timeoutId);
 
     if (runControllerRef.current === controller) {
-      runControllerRef.current = null;
-      setIsRunning(false);
-      setRunPhase("idle");
-    }
+  runControllerRef.current = null;
+  runHandleRef.current = null;
+  setIsRunning(false);
+  setRunPhase("idle");
+}
   }
 }
+
+async function stopRun() {
+  const handle = runHandleRef.current;
+
+  if (!handle || cancellingRunRef.current) return;
+
+  const shouldTryCancellation = runPhase === "queued";
+  const startingDoc = aiWorkspaceRef.current.doc;
+
+  function isSameWorkspace() {
+    return (
+      aiWorkspaceRef.current.doc === startingDoc &&
+      aiWorkspaceRef.current.documentName === handle!.documentName
+    );
+  }
+
+  cancellingRunRef.current = true;
+  setCancellingRun(true);
+  setRunError("");
+
+  // Stop browser polling immediately.
+  // The cancellation request below uses its own timeout.
+  handle.controller.abort("user-stop");
+
+  try {
+    if (!shouldTryCancellation) {
+      setRunNotice(
+        "Stopped waiting for the result. Submitted code may continue running on the execution service."
+      );
+      return;
+    }
+
+    setRunNotice("Requesting cancellation…");
+
+    const access = await fetchRoomAccess(
+      shareToken,
+      AbortSignal.timeout(10_000)
+    );
+
+    if (
+      access.documentName !== handle.documentName ||
+      access.role === "viewer"
+    ) {
+      throw new Error("Execution access has changed.");
+    }
+
+    const response = await fetch(
+      `${API_URL}/api/run/${encodeURIComponent(handle.jobId)}/cancel`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${access.accessToken}`,
+          "X-Run-Token": handle.resultToken,
+        },
+        signal: AbortSignal.timeout(10_000),
+      }
+    );
+
+    const data = await response.json();
+
+    if (!isSameWorkspace()) return;
+
+    if (response.ok || response.status === 409) {
+      setRunNotice(
+        data.message ??
+          "Waiting stopped. Execution cancellation was not confirmed."
+      );
+      return;
+    }
+
+    throw new Error(
+      data.error ?? "Cancellation could not be confirmed."
+    );
+  } catch (err) {
+    if (!isSameWorkspace()) return;
+
+    setRunNotice(
+      `${
+        err instanceof Error
+          ? err.message
+          : "Cancellation could not be confirmed."
+      } Waiting has stopped; the run may still execute.`
+    );
+  } finally {
+    cancellingRunRef.current = false;
+    setCancellingRun(false);
+  }
+}
+
+
   function buildProjectPayload(doc: Y.Doc) {
   const items = doc.getMap<WorkspaceEntry>("files");
   const projectFiles: { path: string; content: string }[] = [];
@@ -1631,6 +1997,23 @@ return cleanup;
 
         {/* Action Controls & Invite Buttons */}
         <div className="workspace-topbar-right">
+          {role !== "viewer" && (
+  <ImportProjectButton
+    language={language}
+    ready={canEdit && !isRunning}
+    onImport={importProject}
+  />
+)}
+          <ExportProjectButton
+  doc={sharedDoc}
+  roomName={roomName}
+  ready={
+    synced &&
+    authenticated &&
+    status === "connected"
+  }
+/>
+
           <button
   type="button"
   className="btn btn-secondary btn-sm"
@@ -1900,12 +2283,42 @@ onMoveFile={moveFile}
   <Play size={13} />
   Run file
 </button>
+{isRunning && (
+  <button
+    type="button"
+    className="btn btn-secondary btn-sm"
+    disabled={
+      cancellingRun ||
+      runPhase === "submitting" ||
+      !runHandleRef.current
+    }
+    onClick={() => void stopRun()}
+  >
+    {runPhase === "submitting"
+      ? "Submitting…"
+      : runPhase === "queued"
+        ? "Cancel queued run"
+        : "Stop waiting"}
+  </button>
+)}
+
+{cancellingRun && (
+  <span role="status" style={{ fontSize: 12 }}>
+    Requesting cancellation…
+  </span>
+)}
 
 <button
   type="button"
   className="btn btn-primary btn-sm"
   onClick={() => runCode("project")}
-  disabled={isRunning || !editor || !canEdit || !activeFile}
+  disabled={
+  isRunning ||
+  cancellingRun ||
+  !editor ||
+  !canEdit ||
+  !activeFile
+}
 >
   <Play size={13} />
   Run project
@@ -1914,12 +2327,17 @@ onMoveFile={moveFile}
                 <button
                   type="button"
                   className="btn btn-ghost btn-sm"
-                  disabled={isRunning || (!runResult && !runError)}
+                 disabled={
+  isRunning ||
+  cancellingRun ||
+  (!runResult && !runError && !runNotice)
+}
                   onClick={() => {
-                    setRunResult(null);
-                    setRunError("");
-                     setAIRunContext(null);
-                  }}
+  setRunResult(null);
+  setRunError("");
+  setRunNotice("");
+  setAIRunContext(null);
+}}
                   title="Clear output"
                 >
                   <RotateCcw size={13} />
@@ -1955,6 +2373,18 @@ onMoveFile={moveFile}
 </span>
                     </div>
                   )}
+                  {runNotice && (
+  <p
+    role="status"
+    style={{
+      margin: "0 0 8px",
+      color: "var(--text-muted)",
+      fontSize: 13,
+    }}
+  >
+    {runNotice}
+  </p>
+)}
 
                   {runError && (
                     <div style={{ color: "var(--accent-rose)", marginBottom: 8 }} role="alert">

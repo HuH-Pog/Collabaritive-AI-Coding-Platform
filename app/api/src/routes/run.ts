@@ -13,7 +13,10 @@ import {
   parseProject,
   prepareProjectSubmission,
 } from "../services/projectRun.js";
-import { runQueue } from "../queues/runQueue.js";
+import {
+  runQueue,
+  runStartedKey,
+} from "../queues/runQueue.js";
 
 const router = Router();
 
@@ -262,6 +265,114 @@ router.get("/:jobId", async (req, res, next) => {
     } catch {
       return res.status(503).json({
         error: "Could not read the run status. Check Redis.",
+      });
+    }
+  } catch (error) {
+    next(error);
+  }
+});
+
+router.post("/:jobId/cancel", async (req, res, next) => {
+  const jobId = req.params.jobId;
+  const resultToken = req.get("x-run-token");
+
+  if (
+    typeof jobId !== "string" ||
+    !/^[0-9a-f-]{36}$/i.test(jobId) ||
+    !resultToken ||
+    !/^[0-9a-f]{64}$/i.test(resultToken)
+  ) {
+    return res.status(400).json({
+      error: "A valid job ID and private result token are required.",
+    });
+  }
+
+  try {
+    const { roomId } = res.locals.runAccess;
+
+    if (!(await Room.exists({ _id: roomId }))) {
+      return res.status(404).json({
+        error: "Room no longer exists.",
+      });
+    }
+
+    try {
+      const job = await runQueue.getJob(jobId);
+
+      if (
+        !job ||
+        job.data.roomId !== String(roomId) ||
+        !timingSafeEqual(
+          Buffer.from(hashToken(resultToken), "hex"),
+          Buffer.from(job.data.resultTokenHash, "hex")
+        )
+      ) {
+        return res.status(404).json({
+          error: "Run not found. Cancellation could not be confirmed.",
+        });
+      }
+
+      const state = await job.getState();
+
+      if (state === "active") {
+        return res.status(409).json({
+          state: "running",
+          message:
+            "This run has already started. Waiting stopped, but execution may continue.",
+        });
+      }
+
+      if (state === "completed" || state === "failed") {
+        return res.status(409).json({
+          state,
+          message:
+            "This run already finished before cancellation. Waiting stopped.",
+        });
+      }
+
+      if (
+        ![
+          "waiting",
+          "delayed",
+          "prioritized",
+          "waiting-children",
+        ].includes(state)
+      ) {
+        return res.status(409).json({
+          message:
+            "This run cannot currently be removed. Waiting stopped; execution cancellation was not confirmed.",
+        });
+      }
+
+      try {
+        // This fails if a worker acquires the job's lock first.
+        await job.remove();
+      } catch {
+        return res.status(409).json({
+          message:
+            "The run could not be removed. It may have started while cancellation was arriving. Waiting stopped.",
+        });
+      }
+
+      const redis = await runQueue.client;
+      const hadStarted = await redis.get(runStartedKey(jobId));
+
+      if (hadStarted) {
+        return res.json({
+          state: "removed",
+          message:
+            "The run record was removed, but processing had already started. Any remote execution may continue.",
+        });
+      }
+
+      return res.json({
+        state: "cancelled",
+        message: "Queued run cancelled.",
+      });
+    } catch {
+      return res.status(503).json({
+        error:
+          "Could not confirm cancellation. Check Redis. A submitted run may still execute.",
       });
     }
   } catch (error) {

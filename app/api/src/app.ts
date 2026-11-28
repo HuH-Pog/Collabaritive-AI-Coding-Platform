@@ -48,5 +48,6 @@ const errorHandler: ErrorRequestHandler = (err, _req, res, _next) => {
 
 app.use(errorHandler);
 app.use("/api/ai", aiRouter);
+app.use(express.json({ limit: "512kb" }));
 
 export default app;

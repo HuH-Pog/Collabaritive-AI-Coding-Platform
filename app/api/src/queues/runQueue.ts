@@ -23,6 +23,10 @@ export type RunJobData = {
 
 export const RUN_QUEUE_NAME = "editor-code-runs";
 
+export function runStartedKey(jobId: string): string {
+  return `${RUN_QUEUE_NAME}:started:${jobId}`;
+}
+
 const port = Number(process.env.REDIS_PORT ?? "6379");
 
 if (!Number.isInteger(port) || port <= 0 || port > 65535) {

@@ -8,10 +8,13 @@ import {
   RUN_QUEUE_NAME,
   redisConnection,
   runQueue,
+  runStartedKey,
   type RunJobData,
   type RunResult,
 } from "../queues/runQueue.js";
 import { executeWithJudge0 } from "../services/judgeRun.js";
+
+
 
 function positiveInteger(value: string | undefined, fallback: number) {
   const number = Number(value ?? fallback);
@@ -59,7 +62,21 @@ async function main() {
         throw new Error("The room was deleted before execution started.");
       }
 
-      return executeWithJudge0(job.data);
+      if (!job.id) {
+  throw new Error("The execution job has no ID.");
+}
+
+// Allows cancellation to distinguish a waiting job from one
+// that started or finished while the cancellation was arriving.
+const redis = await runQueue.client;
+
+await redis.set(
+  runStartedKey(job.id),
+  "1",
+  { EX: 10 * 60 }
+);
+
+return executeWithJudge0(job.data);
     },
 
     {
