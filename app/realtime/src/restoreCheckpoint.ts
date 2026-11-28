@@ -191,6 +191,6 @@ export function startRestoreServer(
     }
   });
 
-  http.listen(1235, "127.0.0.1");
+  http.listen(1235, process.env.CHECKPOINT_RESTORE_HOST ?? "127.0.0.1");
   return http;
 }

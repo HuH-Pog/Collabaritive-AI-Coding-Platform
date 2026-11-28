@@ -196,7 +196,7 @@ router.post("/:id/restore", async (req, res, next) => {
 
   try {
     const response = await fetch(
-      `http://127.0.0.1:1235/restore/${req.params.id}`,
+      `${process.env.CHECKPOINT_RESTORE_URL ?? "http://127.0.0.1:1235"}/restore/${req.params.id}`,
       {
         method: "POST",
         headers: { Authorization: req.get("authorization")! },
