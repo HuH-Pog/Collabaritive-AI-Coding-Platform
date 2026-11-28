@@ -1,0 +1,47 @@
+services:
+  api:
+    image: collab-editor-api:local
+    build:
+      context: .
+      dockerfile: Dockerfile.ec2
+      args:
+        APP_DIR: app/api
+    command: ["node", "dist/server.js"]
+    restart: unless-stopped
+    env_file: ${COLLAB_ENV_DIR:?Set COLLAB_ENV_DIR}/api.env
+    environment:
+      PORT: "4000"
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      CHECKPOINT_RESTORE_URL: http://realtime:1235
+    depends_on:
+      redis:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:4000:4000"
+
+  worker:
+    image: collab-editor-api:local
+    command: ["node", "dist/workers/runWorker.js"]
+    restart: unless-stopped
+    env_file: ${COLLAB_ENV_DIR:?Set COLLAB_ENV_DIR}/api.env
+    environment:
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+    depends_on:
+      redis:
+        condition: service_healthy
+
+  realtime:
+    build:
+      context: .
+      dockerfile: Dockerfile.ec2
+      args:
+        APP_DIR: app/realtime
+    command: ["node", "dist/hocuspocus.js"]
+    restart: unless-stopped
+    env_file: ${COLLAB_ENV_DIR:?Set COLLAB_ENV_DIR}/realtime.env
+    environment:
+      CHECKPOINT_RESTORE_HOST: "0.0.0.0"
+    ports:
+      - "127.0.0.1:1234:1234"

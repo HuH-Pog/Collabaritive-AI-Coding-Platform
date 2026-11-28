@@ -1,0 +1,15 @@
+FROM node:26-bookworm-slim
+
+ARG APP_DIR
+WORKDIR /app
+
+COPY ${APP_DIR}/package.json ${APP_DIR}/package-lock.json ./
+RUN npm ci
+
+COPY ${APP_DIR}/tsconfig.json ./
+COPY ${APP_DIR}/src ./src
+RUN ./node_modules/.bin/tsc --rootDir src --outDir dist \
+    && npm prune --omit=dev
+
+ENV NODE_ENV=production
+USER node
