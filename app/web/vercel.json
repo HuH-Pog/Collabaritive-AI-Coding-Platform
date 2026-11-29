@@ -3,6 +3,10 @@
     {
       "source": "/api/:path*",
       "destination": "https://collab-code-hub.duckdns.org/api/:path*"
+    },
+    {
+      "source": "/socket.io",
+      "destination": "https://collab-code-hub.duckdns.org/socket.io/"
     }
   ]
 }
